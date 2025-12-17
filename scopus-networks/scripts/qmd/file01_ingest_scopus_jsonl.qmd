@@ -1,0 +1,701 @@
+---
+title: "From Scopus JSONL to a Queryable Database"
+subtitle: "Stream → tidy → store"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: show
+    number-sections: true
+execute:
+  echo: true
+  warning: false
+  message: true
+---
+
+# Overview
+
+End-to-end pipeline for transforming **Scopus JSONL** files (optionally gzipped) into a compact and queryable **SQLite** database.
+
+**Design choices**
+
+-   **Streaming reads** to keep memory bounded on large inputs.\
+-   **Clean-as-you-go parsing** that harmonises slightly different field names and shapes across records.\
+-   **Safe update-or-insert writes** so re-runs enrich rather than duplicate.\
+-   **SQLite** for portability (single file, cross-platform).
+
+This document doubles as project documentation and a teaching handout; it runs equally well on small samples.
+
+------------------------------------------------------------------------
+
+# Paths
+
+```{r}
+RAW_DIR <- "data/raw"         # directory with .jsonl or .jsonl.gz files
+DB_PATH <- "data/db/scopus.sqlite"      # single-file SQLite database
+```
+
+------------------------------------------------------------------------
+
+# Packages
+
+```{r message=FALSE}
+library(jsonlite)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(stringr)
+library(DBI)
+library(RSQLite)
+```
+
+------------------------------------------------------------------------
+
+# Small helpers
+
+```{r}
+# Normalize any cell to a list-of-row-objects: [], data.frame, list -> list
+
+.as_list_of_rows <- function(x) {
+if (is.null(x)) return(list())
+if (is.list(x) && !is.data.frame(x)) return(x)
+if (is.data.frame(x)) return(unname(split(x, seq_len(nrow(x)))))
+list()
+}
+
+# Null-coalesce for plain R objects
+
+`%||%` <- function(x, y) if (is.null(x)) y else x
+```
+
+------------------------------------------------------------------------
+
+# Tidy functions for one streamed chunk
+
+These turn a streamed JSONL chunk into tidy frames.
+
+```{r}
+# --- works (one row per record) ---------------------------------------------
+
+works_from_chunk <- function(chunk) {
+chunk %>%
+transmute(
+eid          = .data$eid,
+title        = .data$`dc:title`,
+doi          = .data$`prism:doi`,
+cover_date   = .data$`prism:coverDate`,
+cover_disp   = .data$`prism:coverDisplayDate`,
+journal      = .data$`prism:publicationName`,
+subtype      = .data$subtype,
+subtype_desc = .data$subtypeDescription,
+citedby      = suppressWarnings(as.integer(.data$`citedby-count`)),
+year = suppressWarnings(as.integer(
+stringr::str_extract(paste(cover_date %||% "", cover_disp %||% ""), "([12][0-9]{3})")
+))
+)
+}
+
+# --- authors (explode list -> long table) -----------------------------------
+
+authors_from_chunk <- function(chunk) {
+if (!"author" %in% names(chunk)) return(tibble())
+chunk %>%
+select(eid, author) %>%
+mutate(author = map(author, .as_list_of_rows)) %>%
+unnest_longer(author, keep_empty = FALSE) %>%
+unnest_wider(author) %>%
+mutate(
+# Author order appears as "seq", "@seq", or "order" depending on dump
+author_position = suppressWarnings(as.integer(
+coalesce(
+if ("seq"  %in% names(.)) .data$seq  else NULL,
+if ("@seq" %in% names(.)) .data$`@seq` else NULL,
+if ("order"%in% names(.)) .data$order else NULL
+)
+))
+) %>%
+transmute(
+eid,
+auth_id   = coalesce(!!!rlang::syms(intersect(names(.), c("authid","auth-id","author-id")))),
+auth_name = coalesce(!!!rlang::syms(intersect(names(.), c("authname","author","name")))),
+author_position,
+orcid     = coalesce(!!!rlang::syms(intersect(names(.), c("orcid","orcid-id"))))
+)
+}
+
+# --- affiliations (explode list -> long table) ------------------------------
+
+affils_from_chunk <- function(chunk) {
+if (!"affiliation" %in% names(chunk)) return(tibble())
+
+to_rowlist <- function(x) {
+if (is.null(x)) list()
+else if (is.data.frame(x)) unname(split(x, seq_len(nrow(x))))
+else if (is.list(x)) x
+else list()
+}
+make_coal <- function(df, candidates) {
+cand <- intersect(candidates, names(df))
+if (!length(cand)) rep(NA_character_, nrow(df)) else dplyr::coalesce(!!!df[cand])
+}
+
+df <- chunk %>%
+select(eid, affiliation) %>%
+mutate(affiliation = map(affiliation, to_rowlist)) %>%
+unnest_longer(affiliation, keep_empty = FALSE) %>%
+unnest_wider(affiliation)
+
+if (!nrow(df)) {
+return(tibble(eid=character(), afid=character(), affil=character(),
+city=character(), country=character()))
+}
+
+df$afid    <- if ("afid" %in% names(df)) as.character(df$afid) else rep(NA_character_, nrow(df))
+df$affil   <- make_coal(df, c("affilname","affiliation-name","affiliationName","affiliation"))
+df$city    <- make_coal(df, c("affiliation-city","city"))
+df$country <- make_coal(df, c("affiliation-country","country"))
+
+df %>%
+transmute(eid, afid, affil, city, country) %>%
+distinct()
+}
+
+# --- author ↔ affiliation links (one row per (eid, auth_id, afid)) ----------
+
+authors_afids_from_chunk <- function(chunk) {
+if (!"author" %in% names(chunk)) return(tibble())
+
+# normalize any AFID container → clean character vector (no TRUE/FALSE)
+
+normalize_afid <- function(x) {
+if (is.null(x)) return(character())
+if (is.list(x) || is.data.frame(x)) x <- unlist(x, use.names = FALSE)
+if (is.logical(x)) return(character())
+x <- trimws(as.character(x))
+x[!(x == "" | tolower(x) %in% c("true", "false", "na"))]
+}
+
+base <- chunk %>%
+dplyr::select(eid, author) %>%
+dplyr::mutate(author = purrr::map(author, .as_list_of_rows)) %>%
+tidyr::unnest_longer(author, keep_empty = FALSE) %>%
+tidyr::unnest_wider(author, names_sep = "_")
+
+if (!nrow(base)) return(tibble(eid=character(), auth_id=character(), afid=character()))
+
+coalesce_any <- function(df, cols) {
+nm <- intersect(cols, names(df))
+if (!length(nm)) rep(NA_character_, nrow(df)) else dplyr::coalesce(!!!lapply(nm, function(n) df[[n]]))
+}
+
+base <- base %>%
+dplyr::mutate(
+auth_id     = coalesce_any(., c("authid","author_authid","author-id","auid","@auid")),
+afid_direct = coalesce_any(., c("afid","author_afid","affiliation-id"))
+)
+
+# A) AFIDs attached directly to author
+
+direct <- base %>%
+dplyr::transmute(eid, auth_id, afid_raw = afid_direct) %>%
+dplyr::mutate(afid = purrr::map(afid_raw, normalize_afid)) %>%
+tidyr::unnest_longer(afid, keep_empty = FALSE) %>%
+dplyr::select(eid, auth_id, afid)
+
+# B) AFIDs inside nested author_affiliation / affiliation blocks
+
+aff_col <- intersect(c("author_affiliation", "affiliation"), names(base))
+nested <- tibble()
+if (length(aff_col)) {
+nested <- base %>%
+dplyr::select(eid, auth_id, author_aff = !!rlang::sym(aff_col[1])) %>%
+dplyr::mutate(author_aff = purrr::map(author_aff, .as_list_of_rows)) %>%
+tidyr::unnest_longer(author_aff, keep_empty = FALSE) %>%
+tidyr::unnest_wider(author_aff, names_sep = "_") %>%
+dplyr::mutate(
+afid_raw = coalesce_any(., c("afid","affiliation-id","affiliation_id","@id","id")),
+afid     = purrr::map(afid_raw, normalize_afid)
+) %>%
+tidyr::unnest_longer(afid, keep_empty = FALSE) %>%
+dplyr::select(eid, auth_id, afid)
+}
+
+dplyr::bind_rows(direct, nested) %>%
+dplyr::filter(!is.na(auth_id) & nzchar(auth_id),
+!is.na(afid)    & nzchar(afid)) %>%
+dplyr::distinct()
+}
+```
+
+------------------------------------------------------------------------
+
+# Database creation (SQLite)
+
+Tables are created with the original Scopus-like column names first (for simplicity of ingestion functions), followed by a controlled rename to a more intuitive schema. This keeps the code readable while delivering a clean final schema for analysis.
+
+```{r}
+con <- dbConnect(RSQLite::SQLite(), DB_PATH)
+
+# Pragmas for durability vs speed balance
+
+dbExecute(con, "PRAGMA journal_mode=WAL;")
+dbExecute(con, "PRAGMA synchronous=NORMAL;")
+
+# --- Tables (initial, Scopus-like names) ------------------------------------
+
+# Works (papers)
+
+dbExecute(con, "
+CREATE TABLE IF NOT EXISTS works (
+eid TEXT PRIMARY KEY,
+title TEXT, doi TEXT, cover_date TEXT, cover_disp TEXT,
+journal TEXT, subtype TEXT, subtype_desc TEXT,
+citedby INTEGER, year INTEGER
+);
+")
+
+# Authors (dimension; one row per author id)
+
+dbExecute(con, "
+CREATE TABLE IF NOT EXISTS authors (
+auth_id TEXT PRIMARY KEY,
+auth_name TEXT,
+orcid TEXT
+);
+")
+
+# Affiliations (dimension; one row per affiliation id)
+
+dbExecute(con, "
+CREATE TABLE IF NOT EXISTS affiliations (
+afid TEXT PRIMARY KEY,
+affil TEXT,
+city TEXT,
+country TEXT
+);
+")
+
+# Works × Authors (who wrote which work, and in what order)
+
+dbExecute(con, "
+CREATE TABLE IF NOT EXISTS work_authors (
+eid TEXT,
+auth_id TEXT,
+author_position INTEGER
+);
+")
+
+# Works × Affiliations (which affiliations appear on a work)
+
+dbExecute(con, "
+CREATE TABLE IF NOT EXISTS work_affiliations (
+eid TEXT,
+afid TEXT
+);
+")
+
+# Works × Authors × Affiliations (triple bridge)
+
+dbExecute(con, "
+CREATE TABLE IF NOT EXISTS work_author_affiliations (
+eid TEXT,
+auth_id TEXT,
+afid TEXT
+);
+")
+
+# Helpful indexes
+
+dbExecute(con, "CREATE UNIQUE INDEX IF NOT EXISTS uix_works_doi ON works(doi) WHERE doi IS NOT NULL;")
+dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_works_year  ON works(year);")
+
+dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_auth_eid       ON work_authors(eid);")
+dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_auth_authid    ON work_authors(auth_id);")
+
+dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_affil_eid      ON work_affiliations(eid);")
+dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_affil_afid     ON work_affiliations(afid);")
+
+dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_waa_eid        ON work_author_affiliations(eid);")
+dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_waa_auth       ON work_author_affiliations(auth_id);")
+dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_waa_afid       ON work_author_affiliations(afid);")
+```
+
+------------------------------------------------------------------------
+
+# Rename to intuitive schema (one-time)
+
+This block permanently renames columns in the database to intuitive names and recreates indexes accordingly.
+
+```{r}
+# Close any dangling transactions (safe no-ops if none are open)
+
+try(DBI::dbCommit(con),   silent = TRUE)
+try(DBI::dbRollback(con), silent = TRUE)
+
+DBI::dbWithTransaction(con, {
+
+# Works
+
+DBI::dbExecute(con, "ALTER TABLE works RENAME COLUMN eid         TO id;")
+DBI::dbExecute(con, "ALTER TABLE works RENAME COLUMN cover_disp  TO cover_display;")
+DBI::dbExecute(con, "ALTER TABLE works RENAME COLUMN citedby     TO cited_by;")
+DBI::dbExecute(con, "DROP INDEX IF EXISTS uix_works_doi;")
+DBI::dbExecute(con, "DROP INDEX IF EXISTS ix_works_year;")
+DBI::dbExecute(con, "CREATE UNIQUE INDEX IF NOT EXISTS uix_works_doi ON works(doi) WHERE doi IS NOT NULL;")
+DBI::dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_works_year ON works(year);")
+
+# Authors
+
+DBI::dbExecute(con, "ALTER TABLE authors RENAME COLUMN auth_id   TO id;")
+DBI::dbExecute(con, "ALTER TABLE authors RENAME COLUMN auth_name TO name;")
+DBI::dbExecute(con, "DROP INDEX IF EXISTS ix_auth_authid;")
+DBI::dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_auth_id ON authors(id);")
+
+# Affiliations
+
+DBI::dbExecute(con, "ALTER TABLE affiliations RENAME COLUMN afid  TO id;")
+DBI::dbExecute(con, "ALTER TABLE affiliations RENAME COLUMN affil TO university;")
+DBI::dbExecute(con, "DROP INDEX IF EXISTS ix_affil_afid;")
+DBI::dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_affil_id ON affiliations(id);")
+
+# work_authors
+
+DBI::dbExecute(con, "DROP INDEX IF EXISTS ix_auth_eid;")
+DBI::dbExecute(con, "DROP INDEX IF EXISTS ix_auth_authid;")
+DBI::dbExecute(con, "ALTER TABLE work_authors RENAME COLUMN eid             TO work_id;")
+DBI::dbExecute(con, "ALTER TABLE work_authors RENAME COLUMN auth_id         TO author_id;")
+DBI::dbExecute(con, "ALTER TABLE work_authors RENAME COLUMN author_position TO position;")
+DBI::dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_wa_work ON work_authors(work_id);")
+DBI::dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_wa_auth ON work_authors(author_id);")
+
+# work_affiliations
+
+DBI::dbExecute(con, "DROP INDEX IF EXISTS ix_affil_eid;")
+DBI::dbExecute(con, "DROP INDEX IF EXISTS ix_affil_afid;")
+DBI::dbExecute(con, "ALTER TABLE work_affiliations RENAME COLUMN eid  TO work_id;")
+DBI::dbExecute(con, "ALTER TABLE work_affiliations RENAME COLUMN afid TO affiliation_id;")
+DBI::dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_wf_work ON work_affiliations(work_id);")
+DBI::dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_wf_aff  ON work_affiliations(affiliation_id);")
+
+# work_author_affiliations
+
+DBI::dbExecute(con, "DROP INDEX IF EXISTS ix_waa_eid;")
+DBI::dbExecute(con, "DROP INDEX IF EXISTS ix_waa_auth;")
+DBI::dbExecute(con, "DROP INDEX IF EXISTS ix_waa_afid;")
+DBI::dbExecute(con, "ALTER TABLE work_author_affiliations RENAME COLUMN eid     TO work_id;")
+DBI::dbExecute(con, "ALTER TABLE work_author_affiliations RENAME COLUMN auth_id TO author_id;")
+DBI::dbExecute(con, "ALTER TABLE work_author_affiliations RENAME COLUMN afid    TO affiliation_id;")
+DBI::dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_waa_work ON work_author_affiliations(work_id);")
+DBI::dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_waa_auth ON work_author_affiliations(author_id);")
+DBI::dbExecute(con, "CREATE INDEX IF NOT EXISTS ix_waa_aff  ON work_author_affiliations(affiliation_id);")
+})
+```
+
+------------------------------------------------------------------------
+
+# Schema check
+
+```{r}
+DBI::dbGetQuery(con, "PRAGMA table_info('works');")
+DBI::dbGetQuery(con, "PRAGMA table_info('authors');")
+DBI::dbGetQuery(con, "PRAGMA table_info('affiliations');")
+DBI::dbGetQuery(con, "PRAGMA table_info('work_authors');")
+DBI::dbGetQuery(con, "PRAGMA table_info('work_affiliations');")
+DBI::dbGetQuery(con, "PRAGMA table_info('work_author_affiliations');")
+```
+
+------------------------------------------------------------------------
+
+# Streamed ingestion with idempotent upserts
+
+Each file is read in pages; each page is tidied and written inside a transaction. INSERT OR REPLACE is paired with a left join against existing rows to avoid overwriting richer data with poorer data.
+
+The pagesize parameter controls how many JSONL records are parsed per streaming page (e.g., 20,000). Larger values reduce I/O overhead; smaller values reduce peak memory.
+
+```{r}
+ingest_scopus_file <- function(path, con, pagesize = 20000) {
+message("→ Ingesting: ", basename(path))
+conx <- if (endsWith(path, ".gz")) gzfile(path, "rt") else file(path, "rt")
+on.exit(try(close(conx), silent = TRUE), add = TRUE)
+
+repeat {
+ch <- tryCatch(jsonlite::stream_in(conx, pagesize = pagesize, verbose = FALSE),
+error = function(e) NULL)
+if (is.null(ch) || nrow(ch) == 0) break
+
+
+# Extract tidy frames (Scopus-like names in R data frames)
+w_raw   <- works_from_chunk(ch)          # eid, cover_disp, citedby, ...
+a_raw   <- authors_from_chunk(ch)        # eid, auth_id, auth_name, author_position, orcid
+f_raw   <- affils_from_chunk(ch)         # eid, afid, affil, city, country
+waa_raw <- authors_afids_from_chunk(ch)  # eid, auth_id, afid
+
+# Map R data frames → final DB column names
+w <- w_raw %>%
+  dplyr::rename(
+    id            = eid,
+    cover_display = cover_disp,
+    cited_by      = citedby
+  )
+
+authors_dim <- a_raw %>%
+  dplyr::transmute(
+    id    = auth_id,
+    name  = auth_name,
+    orcid = orcid
+  ) %>%
+  dplyr::filter(!is.na(id) & nzchar(id)) %>%
+  dplyr::distinct()
+
+work_authors_br <- a_raw %>%
+  dplyr::transmute(
+    work_id  = eid,
+    author_id= auth_id,
+    position  = author_position
+  ) %>%
+  dplyr::filter(!is.na(work_id) & nzchar(work_id),
+                !is.na(author_id) & nzchar(author_id)) %>%
+  dplyr::distinct()
+
+affiliations_dim <- f_raw %>%
+  dplyr::transmute(
+    id         = afid,
+    university = affil,
+    city, country
+  ) %>%
+  dplyr::filter(!is.na(id) & nzchar(id)) %>%
+  dplyr::distinct()
+
+work_affils_br <- f_raw %>%
+  dplyr::transmute(
+    work_id         = eid,
+    affiliation_id = afid
+  ) %>%
+  dplyr::filter(!is.na(work_id) & nzchar(work_id),
+                !is.na(affiliation_id) & nzchar(affiliation_id)) %>%
+  dplyr::distinct()
+
+work_author_affils_br <- waa_raw %>%
+  dplyr::transmute(
+    work_id        = eid,
+    author_id      = auth_id,
+    affiliation_id = afid
+  ) %>%
+  dplyr::filter(!is.na(work_id) & nzchar(work_id),
+                !is.na(author_id) & nzchar(author_id),
+                !is.na(affiliation_id) & nzchar(affiliation_id)) %>%
+  dplyr::distinct()
+
+DBI::dbBegin(con)
+ok <- FALSE
+tryCatch({
+  # Works upsert by id / doi
+  if (nrow(w)) {
+    w_id <- w %>% dplyr::filter(!is.na(id) & nzchar(id))
+    if (nrow(w_id)) {
+      DBI::dbWriteTable(con, "tmp_w", w_id, temporary = TRUE, overwrite = TRUE)
+      DBI::dbExecute(con, "
+        INSERT OR REPLACE INTO works
+          (id, title, doi, cover_date, cover_display, journal, subtype, subtype_desc, cited_by, year)
+        SELECT
+          n.id,
+          COALESCE(n.title,         w.title),
+          COALESCE(n.doi,           w.doi),
+          COALESCE(n.cover_date,    w.cover_date),
+          COALESCE(n.cover_display, w.cover_display),
+          COALESCE(n.journal,       w.journal),
+          COALESCE(n.subtype,       w.subtype),
+          COALESCE(n.subtype_desc,  w.subtype_desc),
+          COALESCE(n.cited_by,      w.cited_by),
+          COALESCE(n.year,          w.year)
+        FROM tmp_w AS n
+        LEFT JOIN works AS w ON w.id = n.id;
+      ")
+      DBI::dbExecute(con, "DROP TABLE tmp_w;")
+    }
+
+    w_doi <- w %>% dplyr::filter((is.na(id) | !nzchar(id)) & !is.na(doi) & nzchar(doi))
+    if (nrow(w_doi)) {
+      DBI::dbWriteTable(con, "tmp_wd", w_doi, temporary = TRUE, overwrite = TRUE)
+      DBI::dbExecute(con, "
+        INSERT OR REPLACE INTO works
+          (id, title, doi, cover_date, cover_display, journal, subtype, subtype_desc, cited_by, year)
+        SELECT
+          COALESCE(w.id, NULL),
+          COALESCE(n.title,         w.title),
+          COALESCE(n.doi,           w.doi),
+          COALESCE(n.cover_date,    w.cover_date),
+          COALESCE(n.cover_display, w.cover_display),
+          COALESCE(n.journal,       w.journal),
+          COALESCE(n.subtype,       w.subtype),
+          COALESCE(n.subtype_desc,  w.subtype_desc),
+          COALESCE(n.cited_by,      w.cited_by),
+          COALESCE(n.year,          w.year)
+        FROM tmp_wd AS n
+        LEFT JOIN works AS w ON w.doi = n.doi;
+      ")
+      DBI::dbExecute(con, "DROP TABLE tmp_wd;")
+    }
+  }
+
+  # Dimensions upsert
+  if (nrow(authors_dim)) {
+    DBI::dbWriteTable(con, "tmp_authors", authors_dim, temporary = TRUE, overwrite = TRUE)
+    DBI::dbExecute(con, "
+      INSERT OR REPLACE INTO authors (id, name, orcid)
+      SELECT
+        n.id,
+        COALESCE(NULLIF(n.name,''),  a.name),
+        COALESCE(NULLIF(n.orcid,''), a.orcid)
+      FROM tmp_authors n
+      LEFT JOIN authors a ON a.id = n.id;
+    ")
+    DBI::dbExecute(con, "DROP TABLE tmp_authors;")
+  }
+
+  if (nrow(affiliations_dim)) {
+    DBI::dbWriteTable(con, "tmp_affs", affiliations_dim, temporary = TRUE, overwrite = TRUE)
+    DBI::dbExecute(con, "
+      INSERT OR REPLACE INTO affiliations (id, university, city, country)
+      SELECT
+        n.id,
+        COALESCE(NULLIF(n.university,''), f.university),
+        COALESCE(NULLIF(n.city,''),       f.city),
+        COALESCE(NULLIF(n.country,''),    f.country)
+      FROM tmp_affs n
+      LEFT JOIN affiliations f ON f.id = n.id;
+    ")
+    DBI::dbExecute(con, "DROP TABLE tmp_affs;")
+  }
+
+  # Bridges (append distinct at source)
+  if (nrow(work_authors_br))          DBI::dbAppendTable(con, "work_authors",             work_authors_br)
+  if (nrow(work_affils_br))           DBI::dbAppendTable(con, "work_affiliations",        work_affils_br)
+  if (nrow(work_author_affils_br))    DBI::dbAppendTable(con, "work_author_affiliations", work_author_affils_br)
+
+  ok <- TRUE
+}, error = function(e) {
+  message("  ! Page failed: ", conditionMessage(e))
+}, finally = {
+  if (ok) DBI::dbCommit(con) else DBI::dbRollback(con)
+})
+
+
+}
+invisible(TRUE)
+}
+
+ingest_scopus_folder <- function(folder, con, pattern="\\.jsonl(\\.gz)?$", pagesize=20000) {
+files <- sort(dir(folder, pattern = pattern, full.names = TRUE))
+for (i in seq_along(files)) {
+message(sprintf("[%d/%d] %s", i, length(files), basename(files[i])))
+try(ingest_scopus_file(files[i], con, pagesize = pagesize), silent = TRUE)
+}
+invisible(TRUE)
+}
+```
+
+------------------------------------------------------------------------
+
+# Run ingestion
+
+```{r message=FALSE}
+ingest_scopus_folder(RAW_DIR, con, pagesize = 20000)
+```
+
+------------------------------------------------------------------------
+
+# Sanity checks
+
+```{r message=FALSE}
+# Row counts per table (UNION requires same column names)
+
+DBI::dbGetQuery(con, "
+SELECT 'works' AS tbl, COUNT(*) AS n FROM works
+UNION ALL SELECT 'authors', COUNT(*) FROM authors
+UNION ALL SELECT 'affiliations', COUNT(*) FROM affiliations
+UNION ALL SELECT 'work_authors', COUNT(*) FROM work_authors
+UNION ALL SELECT 'work_affiliations', COUNT(*) FROM work_affiliations
+UNION ALL SELECT 'work_author_affiliations', COUNT(*) FROM work_author_affiliations;
+")
+
+# Works per year
+
+DBI::dbGetQuery(con, "
+SELECT year, COUNT(*) AS n
+FROM works
+GROUP BY year
+ORDER BY year;
+")
+
+# Integrity pings (0 is ideal)
+
+DBI::dbGetQuery(con, "SELECT COUNT(*) AS missing_author_ids FROM work_authors WHERE author_id IS NULL OR author_id='';")
+DBI::dbGetQuery(con, "SELECT COUNT(*) AS missing_affil_ids  FROM work_affiliations WHERE affiliation_id IS NULL OR affiliation_id='';")
+DBI::dbGetQuery(con, "
+SELECT COUNT(*) AS broken_triples
+FROM work_author_affiliations
+WHERE (work_id IS NULL OR work_id='')
+OR (author_id IS NULL OR author_id='')
+OR (affiliation_id IS NULL OR affiliation_id='');
+")
+```
+
+------------------------------------------------------------------------
+
+# Column names per table (quick look)
+
+```{r}
+tables <- c("works","authors","affiliations",
+"work_authors","work_affiliations","work_author_affiliations")
+
+setNames(lapply(tables, DBI::dbListFields, conn = con), tables)
+```
+
+------------------------------------------------------------------------
+
+# Query examples (DB-backed dplyr)
+
+Small, readable examples using the final schema.
+
+```{r message=FALSE, echo=FALSE}
+library(dplyr)
+
+works   <- tbl(con, "works")
+waa     <- tbl(con, "work_authors")
+affbr   <- tbl(con, "work_affiliations")
+authors <- tbl(con, "authors")
+affils  <- tbl(con, "affiliations")
+
+# Example: first two authors for a given year (e.g., 2013)
+
+works %>%
+inner_join(waa, by = c("id" = "work_id")) %>%
+inner_join(authors, by = c("author_id" = "id")) %>%
+filter(year == 2013, position %in% c(1L, 2L)) %>%
+select(year, title, name, position) %>%
+arrange(title, position) %>%
+head(20) %>%
+collect()
+```
+
+------------------------------------------------------------------------
+
+# Maintenance
+
+The pipeline is safe to re-run; rows are upserted.
+
+Periodic housekeeping can keep the database responsive on large workloads.
+
+```{r}
+dbExecute(con, "ANALYZE;")
+dbExecute(con, "VACUUM;")
+```
+
+Backup is a simple file copy of scopus.sqlite.
+
+```{r}
+# dbDisconnect(con)   # uncomment to close the connection at the end
+```
+
+

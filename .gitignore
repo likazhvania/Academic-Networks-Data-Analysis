@@ -47,3 +47,14 @@ po/*~
 
 # RStudio Connect folder
 rsconnect/
+
+
+# IGNORE working_files
+working_files/
+
+# 
+.quarto/
+_site/
+notebooks/
+renv/
+site_libs/

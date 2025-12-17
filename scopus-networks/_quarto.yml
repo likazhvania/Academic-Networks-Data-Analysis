@@ -1,0 +1,30 @@
+project:
+  type: book
+  output-dir: _site         # built HTML goes here
+  execute-dir: project
+
+
+
+book:
+  title: "Scopus Pipeline"
+  author: "Lika Zhvania"
+  #date: "2024-09-01"
+  #repo-url: "https://github.com/likazhvania/geo-r-gis-course/tree/main"
+  #downloads: [pdf]     # Quarto will create these on render
+  sidebar:
+    style: "floating"        # nice left-hand nav
+  chapters:
+    - index.qmd
+    - scripts/qmd/file01_ingest_scopus_jsonl.qmd
+    - part: "Scopus pipeline"
+      chapters:
+        - scripts/qmd/file02_geocoding.qmd
+        
+
+format:
+  html:
+    theme: cosmo        # any Bootswatch theme
+    toc: true
+    code-fold: true
+  pdf:
+    documentclass: scrreprt
